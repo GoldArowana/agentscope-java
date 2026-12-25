@@ -1,0 +1,178 @@
+name: Check Java task persistence
+on:
+  push:
+    branches: [codex-validation.task-4179-133f8205]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 27
+    env:
+      MAIN_SHA: bec0b4977c0a67a3efad0d9c74f118898702b1f2
+      MAIN_TREE: b53262c0c982a40f56bdcb30533b28f425d2d510
+      CANDIDATE: none
+      CANDIDATE_TREE: none
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          repository: agentscope-ai/agentscope-java
+          ref: bec0b4977c0a67a3efad0d9c74f118898702b1f2
+          path: public-main
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '17'
+          distribution: temurin
+      - name: Match source repository, revision and tree
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = GoldArowana/agentscope-java
+          test "$(git remote get-url origin)" = https://github.com/GoldArowana/agentscope-java
+          test "$GITHUB_REF" = refs/heads/codex-validation.task-4179-133f8205
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 2daf5e0145b6ef98fd18ec6e0504341cb233bc2a
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/verify-task-4179-133f8205.yml
+          test "$(git -C public-main remote get-url origin)" = https://github.com/agentscope-ai/agentscope-java
+          test "$(git -C public-main rev-parse HEAD)" = "$MAIN_SHA"
+          test "$(git -C public-main rev-parse HEAD^{tree})" = "$MAIN_TREE"
+          if [ "$CANDIDATE" != none ]; then
+            test "$(git rev-parse HEAD^2)" = "$CANDIDATE"
+            git worktree add --detach candidate "$CANDIDATE"
+            test "$(git -C candidate rev-parse HEAD^{tree})" = "$CANDIDATE_TREE"
+            test "$(git -C candidate rev-parse HEAD^)" = 2daf5e0145b6ef98fd18ec6e0504341cb233bc2a
+            test "$(git -C candidate rev-parse HEAD^2)" = "$MAIN_SHA"
+            git -C candidate diff HEAD --exit-code
+          fi
+          java -version
+          mvn --version
+          git -C public-main diff HEAD --exit-code
+          cat > "$RUNNER_TEMP/WorkspaceTaskResultProbeTest.java" <<'PROBE'
+          package io.agentscope.harness.agent.workspace;
+
+          import static org.junit.jupiter.api.Assertions.*;
+
+          import io.agentscope.core.agent.RuntimeContext;
+          import io.agentscope.harness.agent.filesystem.local.LocalFilesystem;
+          import io.agentscope.harness.agent.filesystem.model.FileUploadResponse;
+          import io.agentscope.harness.agent.filesystem.remote.store.NamespaceFactory;
+          import io.agentscope.harness.agent.subagent.task.TaskRecord;
+          import io.agentscope.harness.agent.subagent.task.TaskStatus;
+          import java.nio.file.Files;
+          import java.nio.file.Path;
+          import java.time.Instant;
+          import java.util.*;
+          import org.junit.jupiter.api.Test;
+          import org.junit.jupiter.api.io.TempDir;
+
+          class WorkspaceTaskResultProbeTest {
+              @TempDir Path root;
+              static final String PATH = "agents/agent-a/tasks/s-1.json";
+              final RuntimeContext alice = RuntimeContext.builder().userId("alice").sessionId("s-1").build();
+              final NamespaceFactory ns = context -> List.of(context.getUserId());
+              class RejectOnce extends LocalFilesystem {
+                  int calls;
+                  RejectOnce() { super(root, false, 10, ns); }
+                  @Override public List<FileUploadResponse> uploadFiles(RuntimeContext rc, List<Map.Entry<String, byte[]>> files) {
+                      assertEquals(PATH, files.get(0).getKey());
+                      calls++;
+                      if (calls == 2) return List.of(FileUploadResponse.fail(PATH, "rejected"));
+                      return super.uploadFiles(rc, files);
+                  }
+              }
+              Instant start(WorkspaceManager manager) {
+                  TaskRecord task = new TaskRecord("t1", "agent-a", "parent", "s-1", null);
+                  task.setStatus(TaskStatus.RUNNING);
+                  manager.writeTaskRecord(alice, "agent-a", "s-1", task);
+                  return manager.readTaskRecord(alice, "agent-a", "s-1", "t1").orElseThrow().getLastUpdatedAt();
+              }
+              @Test void rejectedUploadAndRetry() throws Exception {
+                  RejectOnce backend = new RejectOnce();
+                  try (var manager = WorkspaceManager.withNamespace(root, backend, ns)) {
+                      Instant heartbeat = start(manager);
+                      Path persisted = root.resolve("alice").resolve(PATH);
+                      byte[] original = Files.readAllBytes(persisted);
+                      boolean rejected = manager.failOrphanedTask(alice,"agent-a","s-1","t1",heartbeat,"first");
+                      assertEquals(2, backend.calls);
+                      assertArrayEquals(original,Files.readAllBytes(persisted));
+                      assertEquals(TaskStatus.RUNNING, manager.readTaskRecord(alice,"agent-a","s-1","t1").orElseThrow().getStatus());
+                      assertTrue(manager.failOrphanedTask(alice,"agent-a","s-1","t1",heartbeat,"retry"));
+                      assertEquals(3, backend.calls);
+                      assertEquals(TaskStatus.FAILED, manager.readTaskRecord(alice,"agent-a","s-1","t1").orElseThrow().getStatus());
+                      assertFalse(manager.failOrphanedTask(alice,"agent-a","s-1","t1",Instant.MAX,"again"));
+                      assertEquals(3, backend.calls);
+                      System.out.println("observed rejected="+rejected+" unchanged=true retry=true terminal=false uploads="+backend.calls);
+                      assertFalse(rejected,"rejection cannot report success");
+                  }
+              }
+              @Test void acceptedAndFreshUpdates() throws Exception {
+                  try (var manager = new WorkspaceManager(root)) {
+                      Instant heartbeat = start(manager);
+                      assertFalse(manager.failOrphanedTask(alice,"agent-a","s-1","t1",heartbeat.minusSeconds(1),"fresh"));
+                      assertTrue(manager.failOrphanedTask(alice,"agent-a","s-1","t1",heartbeat,"stale"));
+                      assertFalse(manager.failOrphanedTask(alice,"agent-a","s-1","t1",Instant.MAX,"again"));
+                      assertEquals("stale", manager.readTaskRecord(alice,"agent-a","s-1","t1").orElseThrow().getErrorMessage());
+                      System.out.println("control fresh=false inclusive=true terminal=false persisted=stale");
+                  }
+              }
+          }
+          PROBE
+          echo "d5a8773440540cdde571638baec7d24c98e6f810295811a323b332e9a6a096c2  $RUNNER_TEMP/WorkspaceTaskResultProbeTest.java" | sha256sum -c -
+      - name: Verify the same task update through both write paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          for tree in public-main candidate; do
+            if [ "$tree" = candidate ] && [ "$CANDIDATE" = none ]; then continue; fi
+            (
+              cd "$tree"
+              testfile=agentscope-harness/src/test/java/io/agentscope/harness/agent/workspace/WorkspaceTaskResultProbeTest.java
+              test ! -e "$testfile"
+              cp "$RUNNER_TEMP/WorkspaceTaskResultProbeTest.java" "$testfile"
+              trap 'rm -f "$testfile"' EXIT
+              echo "quality_source agentscope-ai/agentscope-java $(git rev-parse HEAD) $(git rev-parse HEAD^{tree})"
+              rc=0
+              mvn -B -ntp -T1C -pl agentscope-harness -am -Dtest=WorkspaceTaskResultProbeTest -Dsurefire.failIfNoSpecifiedTests=false test > "$RUNNER_TEMP/$tree.log" 2>&1 || rc=$?
+              grep -E 'Tests run:|^\[ERROR\]|BUILD (SUCCESS|FAILURE)|^observed |^control ' "$RUNNER_TEMP/$tree.log" | tail -65 || tail -70 "$RUNNER_TEMP/$tree.log"
+              echo "quality_exit $rc"
+              grep -q '^control fresh=false inclusive=true terminal=false persisted=stale' "$RUNNER_TEMP/$tree.log"
+              if [ "$tree" = public-main ]; then
+                test "$rc" = 1
+                grep -q '^observed rejected=true unchanged=true retry=true terminal=false uploads=3' "$RUNNER_TEMP/$tree.log"
+                grep -q 'Tests run: 2, Failures: 1, Errors: 0, Skipped: 0' "$RUNNER_TEMP/$tree.log"
+                grep -q 'rejection cannot report success' "$RUNNER_TEMP/$tree.log"
+              else
+                test "$rc" = 0
+                grep -q '^observed rejected=false unchanged=true retry=true terminal=false uploads=3' "$RUNNER_TEMP/$tree.log"
+                grep -q 'Tests run: 2, Failures: 0, Errors: 0, Skipped: 0' "$RUNNER_TEMP/$tree.log"
+              fi
+              git diff HEAD --exit-code
+            )
+          done
+      - name: Validate the current Harness reactor
+        if: env.CANDIDATE != 'none'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd candidate
+          test ! -e agentscope-harness/src/test/java/io/agentscope/harness/agent/workspace/WorkspaceTaskResultProbeTest.java
+          mvn -B -ntp -T1C -pl agentscope-harness -am spotless:check > "$RUNNER_TEMP/style.log" 2>&1 || { tail -100 "$RUNNER_TEMP/style.log"; exit 1; }
+          tail -18 "$RUNNER_TEMP/style.log"
+          git diff HEAD --exit-code
+          mvn -B -ntp -T1C -pl agentscope-harness -am clean test > "$RUNNER_TEMP/reactor.log" 2>&1 || { tail -95 "$RUNNER_TEMP/reactor.log"; grep -E '^\[ERROR\]' "$RUNNER_TEMP/reactor.log" | tail -45; exit 1; }
+          grep -E 'WorkspaceTaskRecordAcknowledgementTest|Tests run: [0-9]+, Failures: [0-9]+, Errors: [0-9]+, Skipped: [0-9]+$|BUILD SUCCESS' "$RUNNER_TEMP/reactor.log"
+          grep -q 'Tests run: 1, Failures: 0, Errors: 0, Skipped: 0.*WorkspaceTaskRecordAcknowledgementTest' "$RUNNER_TEMP/reactor.log"
+          tail -20 "$RUNNER_TEMP/reactor.log"
+      - name: Confirm no tracked file changed
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff HEAD --exit-code
+          git -C public-main diff HEAD --exit-code
+          if [ "$CANDIDATE" != none ]; then git -C candidate diff HEAD --exit-code; fi

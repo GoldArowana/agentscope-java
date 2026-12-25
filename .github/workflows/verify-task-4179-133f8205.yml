@@ -11,8 +11,8 @@ jobs:
     env:
       MAIN_SHA: bec0b4977c0a67a3efad0d9c74f118898702b1f2
       MAIN_TREE: b53262c0c982a40f56bdcb30533b28f425d2d510
-      CANDIDATE: none
-      CANDIDATE_TREE: none
+      CANDIDATE: 4c3b9d35367c465d2a37f4ce6a894c2312a72299
+      CANDIDATE_TREE: d674e9393c1d23ef4d8bc70e6e8bc7c29ec96015
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -36,7 +36,7 @@ jobs:
           test "$(git remote get-url origin)" = https://github.com/GoldArowana/agentscope-java
           test "$GITHUB_REF" = refs/heads/codex-validation.task-4179-133f8205
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 6fe45cf87844e0d1b585e19eb02ef4bb2b0e731f
+          test "$(git rev-parse HEAD^)" = fa00b058505d5702770f7e45f57ab171ab6b8109
           test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/verify-task-4179-133f8205.yml
           test "$(git -C public-main remote get-url origin)" = https://github.com/agentscope-ai/agentscope-java
           test "$(git -C public-main rev-parse HEAD)" = "$MAIN_SHA"
